@@ -1,7 +1,8 @@
 /* Keeps a copy of the page on the phone so a list still opens in a store with no signal.
-   Network first, cached copy as the fallback. The list itself is never fetched or cached:
-   it lives in the link's #fragment, which browsers don't send. */
-var CACHE = 'jnl-v1';
+   Network first, cached copy as the fallback. Only this site's own files: a long link carries its list in the
+   #fragment (never sent anywhere), and a short link's list comes from the grocery link store, another site this
+   worker leaves alone (the page keeps its own copy of each list it opened). */
+var CACHE = 'jnl-v2';
 var FILES = [
   './',
   './index.html',

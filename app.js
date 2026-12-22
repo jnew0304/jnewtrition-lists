@@ -1,9 +1,13 @@
 /*
  * J.Newtrition tap-to-check grocery list.
  *
- * The whole list travels in the link's #fragment: "#v1." + base64url(raw DEFLATE(JSON)).
- * Browsers never send the fragment to the server, so the list stays on the phone.
- * Ticks are saved in this phone's localStorage, one entry per list.
+ * Two kinds of link:
+ *   long   "#v1." + base64url(raw DEFLATE(JSON)): the whole list travels in the link (PDF buttons use these).
+ *   short  "#K7mQ2xPa9L": a 10-character code the page looks up in the grocery link store, J.Newtrition's own
+ *          Google Apps Script (tools/grocery-link/apps-script/Code.gs). Chat messages use these. The page keeps
+ *          a copy of each list it opened, so it opens again with no signal in the store.
+ * Browsers never send the #fragment to this site. Ticks are saved in this phone's localStorage, one entry per
+ * list, keyed by the list itself, so a long and a short link to the same list share their check marks.
  *
  * JSON (compact keys, made by tools/grocery-link/grocery_link.py):
  *   n  first name           w  week label          t  title (optional)
@@ -19,6 +23,10 @@
 
   // Same numbers as LIMITS in tools/grocery-link/grocery_link.py (items has headroom here).
   var LIMITS = { name: 160, amount: 220, swap: 160, aisle: 60, n: 40, w: 40, t: 40, f: 300, sections: 30, items: 400 };
+
+  // The grocery link store's web app (STORE in grocery_link.py and the coach skill's make_list.py match it).
+  var STORE = 'https://script.google.com/macros/s/AKfycbywz35_CWEEeW7sULhBoHG2fgGvSvEYcpLBW6jvazYs2P1cywfacS_-frWCIiycAeuN/exec';
+  var CODE_RE = /^[A-Za-z][A-Za-z0-9]{9}$/;
 
   function b64urlToBytes(s) {
     if (!/^[A-Za-z0-9_-]+$/.test(s)) throw new Error('bad characters');
@@ -68,15 +76,22 @@
     return list;
   }
 
-  // "#v1.<payload>" -> { key, list }
+  // A list's JSON text -> { key, list }. The key comes from the list itself, so the long and the short link
+  // to the same list share their check marks.
+  function fromText(json) {
+    if (typeof json !== 'string') throw new Error('not a list');
+    return { key: 'jnl:' + fnv1a(json), list: clean(JSON.parse(json)) };
+  }
+
+  // "#v1.<payload>" -> { key, list }      "#<10-character code>" -> { code }
   function parse(hash) {
     var h = String(hash || '').replace(/^#/, '');
+    if (CODE_RE.test(h)) return { code: h };
     var dot = h.indexOf('.');
     if (dot < 1) throw new Error('no list in link');
     var version = h.slice(0, dot), payload = h.slice(dot + 1);
     if (version !== 'v1') throw new Error('unknown version');
-    var json = utf8(Inflate.inflateRaw(b64urlToBytes(payload)));
-    return { key: 'jnl:' + fnv1a(payload), list: clean(JSON.parse(json)) };
+    return fromText(utf8(Inflate.inflateRaw(b64urlToBytes(payload))));
   }
 
   function fnv1a(str) {
@@ -89,7 +104,7 @@
   }
 
   if (isNode) {
-    module.exports = { parse: parse, clean: clean, fnv1a: fnv1a };
+    module.exports = { parse: parse, clean: clean, fnv1a: fnv1a, fromText: fromText, STORE: STORE };
     return;
   }
   root.JNList = { parse: parse };
@@ -111,12 +126,15 @@
 
   function $(id) { return document.getElementById(id); }
 
-  function remember(key) {
-    var idx = store.get('jnl:index') || [];
+  // Keep the 15 most recent entries of a kind (check marks in 'jnl:index', copies of short-link lists in
+  // 'jnl:texts') and drop older ones.
+  function remember(key, index) {
+    index = index || 'jnl:index';
+    var idx = store.get(index) || [];
     idx = idx.filter(function (k) { return k !== key; });
     idx.unshift(key);
-    idx.slice(15).forEach(store.del); // keep the 15 most recent lists
-    store.set('jnl:index', idx.slice(0, 15));
+    idx.slice(15).forEach(store.del);
+    store.set(index, idx.slice(0, 15));
   }
 
   function showMessage(title, text) {
@@ -141,6 +159,65 @@
       showMessage('This link looks incomplete', 'Ask your coach to send your grocery list link again.');
       return;
     }
+    if (parsed.code) openCode(parsed.code);
+    else show(parsed);
+  }
+
+  // Short link: the list's JSON text from the store, or this phone's copy from an earlier visit.
+  function fetchList(code) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 20000);
+    return fetch(STORE + '?code=' + encodeURIComponent(code), {
+      credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      if (!res.ok) throw new Error('store ' + res.status);
+      return res.json();
+    }).then(function (data) {
+      clearTimeout(timer);
+      if (!data || data.ok !== true || typeof data.list !== 'string') {
+        var err = new Error((data && data.error) || 'not found');
+        err.missing = true;
+        throw err;
+      }
+      return data.list;
+    }, function (e) {
+      clearTimeout(timer);
+      throw e;
+    });
+  }
+
+  function openCode(code) {
+    var textKey = 'jnl:text:' + code;
+    var copy = store.get(textKey);
+    if (typeof copy === 'string') {
+      try {
+        var mine = fromText(copy);
+        remember(textKey, 'jnl:texts');
+        show(mine);
+        return;
+      } catch (e) {
+        store.del(textKey);
+      }
+    }
+    fetchList(code).then(function (json) {
+      var parsed;
+      try {
+        parsed = fromText(json);
+      } catch (e) {
+        e.bad = true;
+        throw e;
+      }
+      store.set(textKey, json);
+      remember(textKey, 'jnl:texts');
+      show(parsed);
+    }).catch(function (e) {
+      if (e && e.bad) showMessage('This link looks incomplete', 'Ask your coach to send your grocery list link again.');
+      else if (e && e.missing) showMessage("We can't find this list", 'Ask your coach to send your grocery list link again.');
+      else showMessage('No signal right now', 'Open this link again once you have signal. After that it opens in the store even without signal.');
+    });
+  }
+
+  function show(parsed) {
     var list = parsed.list, key = parsed.key;
     var saved = store.get(key) || {};
     var checked = {};
